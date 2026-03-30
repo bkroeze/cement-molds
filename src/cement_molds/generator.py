@@ -180,7 +180,8 @@ def _create_negative_shape(
     wall_thickness: float,
     draft_angle: float,
 ) -> Part:
-    """Create the negative mold shape."""
+    """Create an open-topped mold skin (walls only, no surrounding block)."""
+    # Create the inner cavity (letter shape with draft)
     cavity = _create_inward_tapered_cavity(
         letter=letter,
         font=font,
@@ -189,22 +190,44 @@ def _create_negative_shape(
         draft_angle=draft_angle,
     )
 
-    draft_percent = 2.0 * math.tan(math.radians(draft_angle)) * height / base_width
-    top_size = base_width * (1.0 + draft_percent)
-    if top_size <= 0:
-        raise ValueError("Draft/geometry produced a non-positive top size.")
+    # Create outer shell by offsetting the letter shape outward by wall_thickness
+    # Both use same draft so walls remain parallel
+    outer = _create_text_with_lofted_draft(
+        letter=letter,
+        font=font,
+        base_width=base_width + 2 * wall_thickness,
+        height=height,
+        draft_angle=draft_angle,
+        outer_scale=1.0
+        + 2.0
+        * math.tan(math.radians(draft_angle))
+        * height
+        / (base_width + 2 * wall_thickness),
+        inner_scale=1.0
+        - 2.0
+        * math.tan(math.radians(draft_angle))
+        * height
+        / (base_width + 2 * wall_thickness),
+    )
 
-    box_width = top_size + 2 * wall_thickness
-    box_depth = top_size + 2 * wall_thickness
-    box_height = height + wall_thickness
+    # Create the floor (thin slab at bottom)
+    font_path = str(font) if Path(font).exists() else None
+    font_name = font if not Path(font).exists() else None
 
-    with BuildPart() as mold:
+    with BuildPart() as floor_part:
         with BuildSketch(Plane.XY):
-            Rectangle(box_width, box_depth)
-        extrude(amount=box_height)
+            Text(
+                txt=letter,
+                font_size=base_width + 2 * wall_thickness,
+                font_path=font_path,
+                font=font_name,
+                align=(Align.CENTER, Align.CENTER),
+            )
+        extrude(amount=wall_thickness)
 
-    cavity_moved = cavity.move(Location((0, 0, wall_thickness)))
-    result = mold.part - cavity_moved
+    # Combine: outer shell - cavity + floor
+    walls = outer - cavity.move(Location((0, 0, 0)))
+    result = walls + floor_part.part
 
     return result
 
