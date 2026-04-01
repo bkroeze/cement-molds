@@ -17,6 +17,8 @@ from build123d import (
     Location,
     loft,
     Face,
+    Compound,
+    Shell,
 )
 from .types import Mode
 
@@ -180,41 +182,86 @@ def _create_negative_shape(
     wall_thickness: float,
     draft_angle: float,
 ) -> Part:
-    """Create an open-topped mold skin (walls only, no surrounding block)."""
-    # Create the inner cavity (letter shape with draft)
-    cavity = _create_inward_tapered_cavity(
-        letter=letter,
-        font=font,
-        base_width=base_width,
-        height=height,
-        draft_angle=draft_angle,
-    )
+    """Create an open-topped mold skin with walls built from wire boundaries.
 
-    # Create outer shell by offsetting the letter shape outward by wall_thickness
-    # Both use same draft so walls remain parallel
-    outer = _create_text_with_lofted_draft(
-        letter=letter,
-        font=font,
-        base_width=base_width + 2 * wall_thickness,
-        height=height,
-        draft_angle=draft_angle,
-        outer_scale=1.0
-        + 2.0
-        * math.tan(math.radians(draft_angle))
-        * height
-        / (base_width + 2 * wall_thickness),
-        inner_scale=1.0
-        - 2.0
-        * math.tan(math.radians(draft_angle))
-        * height
-        / (base_width + 2 * wall_thickness),
-    )
-
-    # Create the floor (thin slab at bottom)
+    This approach creates separate walls for outer and inner boundaries,
+    ensuring interior walls (like in 'D', 'O', etc.) are properly rendered.
+    The mold is open at the top for pouring.
+    """
     font_path = str(font) if Path(font).exists() else None
     font_name = font if not Path(font).exists() else None
 
-    with BuildPart() as floor_part:
+    # Calculate draft scales
+    outer_scale = 1.0 + 2.0 * math.tan(math.radians(draft_angle)) * height / base_width
+    inner_scale = 1.0 - 2.0 * math.tan(math.radians(draft_angle)) * height / base_width
+
+    if outer_scale <= 0.0 or inner_scale <= 0.0:
+        raise ValueError(
+            "Draft too steep for current base size/height. Reduce --angle or increase --base."
+        )
+
+    if draft_angle > 0.0:
+        print(
+            f"  Draft: {draft_angle}° → outer scale {outer_scale:.3f}, inner scale {inner_scale:.3f}"
+        )
+
+    # Get base letter profile
+    with BuildSketch(Plane.XY) as base_sketch:
+        Text(
+            txt=letter,
+            font_size=base_width,
+            font_path=font_path,
+            font=font_name,
+            align=(Align.CENTER, Align.CENTER),
+        )
+
+    base_face = list(base_sketch.sketch.faces())[0]
+    outer_wire = base_face.outer_wire()
+    inner_wires = list(base_face.inner_wires())
+
+    # Create top profile wires with draft scaling
+    outer_wire_top = outer_wire.scale(outer_scale).move(Location((0, 0, height)))
+    inner_wires_top = [
+        wire.scale(inner_scale).move(Location((0, 0, height))) for wire in inner_wires
+    ]
+
+    # Build outer wall by lofting outer wire to scaled outer wire at height
+    outer_base = Face(outer_wire)
+    outer_top = Face(outer_wire_top)
+
+    with BuildPart() as outer_wall:
+        loft((outer_base, outer_top))
+
+    # Remove top face to make it open-topped
+    outer_shell = outer_wall.part.shells()[0]
+    outer_faces = list(outer_shell.faces())
+    outer_top_face = [
+        f
+        for f in outer_faces
+        if f.normal_at(0.5, 0.5).Z > 0.99 and abs(f.center().Z - height) < 1
+    ][0]
+    outer_open = outer_shell.cut(Face(outer_top_face.wrapped))
+
+    # Build inner walls (one for each inner wire/hole), open at top
+    inner_open_shells: List[Shell] = []
+    for i, inner_wire in enumerate(inner_wires):
+        inner_base = Face(inner_wire)
+        inner_top = Face(inner_wires_top[i])
+
+        with BuildPart() as inner_wall:
+            loft((inner_base, inner_top))
+
+        inner_shell = inner_wall.part.shells()[0]
+        inner_faces = list(inner_shell.faces())
+        inner_top_face = [
+            f
+            for f in inner_faces
+            if f.normal_at(0.5, 0.5).Z > 0.99 and abs(f.center().Z - height) < 1
+        ][0]
+        inner_open_shells.append(inner_shell.cut(Face(inner_top_face.wrapped)))
+
+    # Build floor (solid base with thickness = wall_thickness)
+    with BuildPart() as floor:
         with BuildSketch(Plane.XY):
             Text(
                 txt=letter,
@@ -225,9 +272,8 @@ def _create_negative_shape(
             )
         extrude(amount=wall_thickness)
 
-    # Combine: outer shell - cavity + floor
-    walls = outer - cavity.move(Location((0, 0, 0)))
-    result = walls + floor_part.part
+    # Combine: open shell + floor + inner open shells
+    result = Compound([outer_open, floor.part] + inner_open_shells)
 
     return result
 
